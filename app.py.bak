@@ -1,0 +1,314 @@
+# final upgraded Unified Finance Dashboard + Smart Chat (FIXED)
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go
+from datetime import datetime
+
+# -------------------------
+# Page config / header
+# -------------------------
+st.set_page_config(page_title="Unified Finance Dashboard", layout="wide", page_icon="📊")
+
+st.markdown("""
+<div style="background: linear-gradient(90deg,#052744,#0e5a72); padding:22px; border-radius:12px; color:white;">
+  <h1 style="text-align:center; margin:0;">📊 UNIFIED FINANCE DASHBOARD</h1>
+  <p style="text-align:center; margin:4px 0 0 0; color:#d5eef8;">Multi-sheet • Cleaned data • Company profiles • Portfolio analytics • Smart Chat</p>
+</div>
+""", unsafe_allow_html=True)
+
+# -------------------------
+# Helpers: robust find columns, clean names
+# -------------------------
+def clean_columns(df):
+    df = df.copy()
+    cols = [str(c).strip() for c in df.columns]
+    cols = [c.replace("Porfolio", "Portfolio").replace("Portifolio", "Portfolio").replace("Portfolio variance", "Portfolio Variance") for c in cols]
+    df.columns = cols
+    return df
+
+def find_col(df, keywords):
+    if df is None or df.empty:
+        return None
+    cols = list(df.columns)
+    cols_l = [c.lower() for c in cols]
+    for k in keywords:
+        k = k.lower()
+        for i,c in enumerate(cols_l):
+            if k in c:
+                return cols[i]
+    return None
+
+def pretty(x, nd=4):
+    try:
+        return float(x) if np.isfinite(float(x)) else x
+    except:
+        return x
+
+# -------------------------
+# Load all sheets
+# -------------------------
+FILE = "ALL_BANKS_FINAL.xlsx"
+try:
+    xls = pd.ExcelFile(FILE)
+except Exception as e:
+    st.error(f"Missing or unreadable file: {FILE}. Place file in the app folder. ({e})")
+    st.stop()
+
+sheets = xls.sheet_names
+st.sidebar.header("Load options")
+sheet_choice = st.sidebar.selectbox("Choose sheet to view (auto detects)", ["Auto-detect"] + sheets)
+
+# auto-detect stocks and portfolio
+all_sheets = {s: pd.read_excel(FILE, sheet_name=s) for s in sheets}
+
+# choose active sheet for table view:
+if sheet_choice == "Auto-detect":
+    stock_sheet = None
+    port_sheet = None
+    for s,df in all_sheets.items():
+        cols_l = " ".join([str(c).lower() for c in df.columns])
+        if "annualised" in cols_l or "annualized" in cols_l or "standard deviation" in cols_l:
+            stock_sheet = s if stock_sheet is None else stock_sheet
+        if "utility" in cols_l or "portfolio" in s.lower() or "weight" in cols_l:
+            port_sheet = s if port_sheet is None else port_sheet
+    if stock_sheet is None:
+        stock_sheet = sheets[0]
+    if port_sheet is None and len(sheets) > 1:
+        port_sheet = [s for s in sheets if s != stock_sheet][0]
+else:
+    stock_sheet = sheet_choice if sheet_choice.upper() == "STOCKS" else None
+    port_sheet = sheet_choice if sheet_choice.upper() == "PORTFOLIO" else None
+    if stock_sheet is None:
+        for s,df in all_sheets.items():
+            cols_l = " ".join([str(c).lower() for c in df.columns])
+            if "annualised" in cols_l or "annualized" in cols_l:
+                stock_sheet = s
+                break
+    if port_sheet is None:
+        for s,df in all_sheets.items():
+            cols_l = " ".join([str(c).lower() for c in df.columns])
+            if "utility" in cols_l or "portfolio return" in cols_l:
+                port_sheet = s
+                break
+
+# read dataframes
+stocks_df = all_sheets.get(stock_sheet, pd.DataFrame()).copy() if stock_sheet else pd.DataFrame()
+portfolio_df = all_sheets.get(port_sheet, pd.DataFrame()).copy() if port_sheet else pd.DataFrame()
+
+# clean column names and drop empty rows/cols
+def clean_df(df):
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.dropna(how="all", axis=0).dropna(how="all", axis=1)
+    df = clean_columns(df)
+    df = df.loc[:, ~df.columns.str.contains("Unnamed", case=False)]
+    df = df.reset_index(drop=True)
+    return df
+
+stocks_df = clean_df(stocks_df)
+portfolio_df = clean_df(portfolio_df)
+
+# force drop rows with >80% missing
+def drop_sparse_rows(df, thresh=0.2):
+    if df.empty:
+        return df
+    return df.dropna(thresh=max(1, int(len(df.columns)*thresh))).reset_index(drop=True)
+
+stocks_df = drop_sparse_rows(stocks_df)
+portfolio_df = drop_sparse_rows(portfolio_df)
+
+# ensure company count correct: remove duplicates/empty name rows
+if not stocks_df.empty:
+    company_col = stocks_df.columns[0]
+    stocks_df = stocks_df[~(stocks_df[company_col].isna())]
+    stocks_df = stocks_df[~stocks_df[company_col].astype(str).str.lower().str.contains("unnam|nan|^$")]
+    stocks_df = stocks_df.reset_index(drop=True)
+
+# Sidebar filters
+st.sidebar.markdown("### Filters & view")
+view_mode = st.sidebar.radio("Main view", ["Combined (Stocks + Portfolio)", "Stocks only", "Portfolio only"])
+top_n = st.sidebar.slider("Top N for lists", 5, 30, 10)
+sector_col = find_col(stocks_df, ["sector"])
+selected_sector = None
+if sector_col:
+    sectors = ["All"] + sorted(stocks_df[sector_col].astype(str).unique().tolist())
+    selected_sector = st.sidebar.selectbox("Sector filter", sectors)
+
+# -------------------------
+# Stocks visuals & layout
+# -------------------------
+if view_mode in ["Combined (Stocks + Portfolio)", "Stocks only"]:
+    st.markdown("## 📈 Company Analytics")
+    if stocks_df.empty:
+        st.info("No stocks-like sheet detected or it is empty.")
+    else:
+        df = stocks_df.copy()
+        if selected_sector and selected_sector != "All":
+            df = df[df[sector_col] == selected_sector]
+
+        company_col = df.columns[0]
+        return_col = find_col(df, ["annualised returns", "annualised return", "annualized", "annual return", "annualised"])
+        risk_col = find_col(df, ["standard deviation", "standard deviation (risk)", "std", "risk"])
+        cpoint_col = find_col(df, ["cpoint"])
+        alpha_col = find_col(df, ["alpha"])
+        beta_col = find_col(df, ["beta slope", "beta"])
+
+        df = df[~df[company_col].isna()].reset_index(drop=True)
+        total_companies = len(df)
+
+        k1, k2, k3, k4 = st.columns([1.2,1.2,1.2,1])
+        k1.metric("Max Annual Return", f"{pretty(df[return_col].max()):.4f}" if return_col else "N/A")
+        k2.metric("Min Risk (std)", f"{pretty(df[risk_col].min()):.4f}" if risk_col else "N/A")
+        k3.metric("Avg Cpoint", f"{pretty(df[cpoint_col].mean()):.4f}" if cpoint_col else "N/A")
+        k4.metric("Companies (count)", f"{total_companies}")
+
+        st.markdown("---")
+        st.markdown("### 🏆 Top Companies (table)")
+        try:
+            st.dataframe(df.sort_values(return_col, ascending=False).head(top_n))
+        except Exception:
+            st.dataframe(df.head(top_n))
+
+        if return_col and risk_col:
+            st.markdown("### 🎯 Risk vs Return (Interactive)")
+            size_col = cpoint_col if cpoint_col in df.columns else None
+            color_col = sector_col if sector_col in df.columns else cpoint_col
+            fig = px.scatter(df, x=risk_col, y=return_col, hover_name=company_col,
+                             color=color_col, size=size_col,
+                             title="Risk vs Return", template="plotly_white")
+            st.plotly_chart(fig, use_container_width=True)
+
+        if return_col and risk_col and alpha_col:
+            st.markdown("### 🚀 3D Risk / Return / Alpha")
+            fig3d = px.scatter_3d(df, x=return_col, y=risk_col, z=alpha_col,
+                                  color=cpoint_col if cpoint_col in df.columns else None,
+                                  hover_name=company_col)
+            st.plotly_chart(fig3d, use_container_width=True)
+
+        if return_col:
+            st.markdown("### 📈 Top Returns (bar)")
+            top_ret = df.sort_values(return_col, ascending=False).head(top_n)
+            fig_bar = px.bar(top_ret, x=company_col, y=return_col, color=return_col, title=f"Top {top_n} by Return", template="plotly_white")
+            st.plotly_chart(fig_bar, use_container_width=True)
+
+        if sector_col:
+            st.markdown("### 🌐 Sector breakdown (sunburst)")
+            try:
+                sb = df.groupby([sector_col, company_col])[return_col].mean().reset_index()
+                fig_s = px.sunburst(sb, path=[sector_col, company_col], values=return_col, title="Sector → Companies")
+                st.plotly_chart(fig_s, use_container_width=True)
+            except Exception:
+                pass
+
+        st.markdown("### 🔥 Correlation heatmap")
+        numcols = df.select_dtypes(include=[np.number]).columns
+        if len(numcols) >= 2:
+            corr = df[numcols].corr()
+            fig_heat = px.imshow(corr, text_auto=True, title="Correlation matrix", color_continuous_scale="RdBu")
+            st.plotly_chart(fig_heat, use_container_width=True)
+
+        st.markdown("### 📘 Company Profile")
+        comp_choice = st.selectbox("Select company for full profile", ["-- none --"] + df[company_col].astype(str).tolist())
+        if comp_choice != "-- none --":
+            row = df[df[company_col].astype(str) == comp_choice].iloc[0]
+            items = []
+            for c in df.columns:
+                items.append(f"<b>{c}:</b> {pretty(row[c])}")
+            html = "<div style='padding:12px;border-radius:8px;background:#f7fbfd;'>"+ "<br>".join(items) + "</div>"
+            st.markdown(html, unsafe_allow_html=True)
+
+        st.markdown("### 🧠 Market Insight")
+        try:
+            best = df.sort_values(return_col, ascending=False).iloc[0]
+            lowest = df.sort_values(risk_col, ascending=True).iloc[0]
+            summary = f"- Highest return: **{best[company_col]}** ({pretty(best[return_col]):.4f})\n- Lowest risk: **{lowest[company_col]}** ({pretty(lowest[risk_col]):.4f})\n- Average return: {pretty(df[return_col].mean()):.4f}\n- Average risk: {pretty(df[risk_col].mean()):.4f}"
+            st.info(summary)
+        except Exception:
+            pass
+
+# -------------------------
+# Portfolio visuals
+# -------------------------
+if view_mode in ["Combined (Stocks + Portfolio)", "Portfolio only"]:
+    st.markdown("## 💼 Portfolio Analytics")
+    if portfolio_df.empty:
+        st.info("No portfolio-like sheet detected or it is empty.")
+    else:
+        p = portfolio_df.copy()
+        p = clean_df(p)
+        pref = find_col(p, ["portfolio return", "portfolio_return", "return"])
+        prsk = find_col(p, ["portfolio risk", "portfolio_risk", "risk"])
+        utilcol = find_col(p, ["utility", "util"])
+        computed_util = None
+        if utilcol is None and pref and prsk:
+            try:
+                r = float(pd.to_numeric(p[pref].dropna().iloc[0]))
+                s = float(pd.to_numeric(p[prsk].dropna().iloc[0]))
+                computed_util = r / s if s != 0 else None
+            except:
+                computed_util = None
+
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            if pref: st.metric("Portfolio Return", f"{pretty(p[pref].iloc[0]):.6f}")
+            else: st.metric("Portfolio Return", "N/A")
+        with col2:
+            if prsk: st.metric("Portfolio Risk", f"{pretty(p[prsk].iloc[0]):.6f}")
+            else: st.metric("Portfolio Risk", "N/A")
+        with col3:
+            if utilcol: st.metric("Utility", f"{pretty(p[utilcol].iloc[0]):.6f}")
+            elif computed_util is not None: st.metric("Utility (computed)", f"{computed_util:.6f}")
+            else: st.metric("Utility", "N/A")
+
+        st.markdown("### 📋 Portfolio Table")
+        st.dataframe(p)
+
+        wcol = find_col(p, ["weight", "weights", "w"])
+        if wcol and wcol in p.columns:
+            st.markdown("### 🥧 Weight allocation")
+            try:
+                fig_p = px.pie(p, names=p.columns[0], values=wcol, title="Weights")
+                st.plotly_chart(fig_p, use_container_width=True)
+            except:
+                pass
+
+# -------------------------
+# Chatbot (rule-based, company detailed report)
+# -------------------------
+st.markdown("---")
+st.markdown("### 🤖 Smart Chat (type a company name or ask 'highest return', 'lowest risk')")
+
+q = st.text_input("Ask question or company name:")
+if st.button("Ask"):
+    text = str(q).strip().lower()
+    answered = False
+    if not stocks_df.empty:
+        for comp in stocks_df[stocks_df.columns[0]].astype(str).tolist():
+            if comp.lower() in text:
+                row = stocks_df[stocks_df[stocks_df.columns[0]] == comp].iloc[0]
+                lines = [f"**Company Report — {comp}**"]
+                for c in stocks_df.columns:
+                    lines.append(f"- {c}: {pretty(row[c])}")
+                st.success("\n".join(lines))
+                answered = True
+                break
+    if not answered and "highest" in text and ("return" in text or "returns" in text):
+        rc = find_col(stocks_df, ["annualised returns","annualized","annual return"])
+        if rc:
+            best = stocks_df.sort_values(rc, ascending=False).iloc[0]
+            st.success(f"Highest return: {best[stocks_df.columns[0]]} → {pretty(best[rc]):.4f}")
+            answered = True
+    if not answered and "lowest" in text and "risk" in text:
+        rc = find_col(stocks_df, ["standard deviation","risk","std"])
+        if rc:
+            low = stocks_df.sort_values(rc, ascending=True).iloc[0]
+            st.success(f"Lowest risk: {low[stocks_df.columns[0]]} → {pretty(low[rc]):.4f}")
+            answered = True
+    if not answered:
+        st.warning("Try 'MARUTI' or 'highest return' or 'lowest risk' or a company name exactly.")
+
+# Footer
+st.markdown("---")
+st.caption(f"Dashboard generated • {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}")
